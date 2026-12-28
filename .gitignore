@@ -1,2 +1,64 @@
 agents.md
 .venv/
+
+# Local assistant notes
+AGENTS.md
+
+# Python environments and interpreter artifacts
+venv/
+myenv/
+env/
+__pycache__/
+*.py[cod]
+*.pyd
+
+# Test, coverage, type-check and lint caches
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
+.tox/
+.nox/
+
+# Build and packaging output
+build/
+dist/
+*.egg-info/
+.eggs/
+pip-wheel-metadata/
+
+# Local environment settings and credentials
+.env
+.env.*
+!.env.example
+!.env.template
+.databrickscfg
+.databricks/
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local runtime output and client data (not source code)
+*.log
+.state/
+scratch/
+checkpoints/
+output/
+outputs/
+artifacts/
+/data/
+/ingestion/data/
+
+# Local IDE and operating-system artifacts
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
