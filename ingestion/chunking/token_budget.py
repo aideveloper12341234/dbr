@@ -19,7 +19,7 @@ import unicodedata
 
 class TokenBudget:
     LIMIT = 480
-    RECIPE = "bge-wordpiece-conservative-v1-native-arrays-v1"
+    RECIPE = "bge-wordpiece-conservative-v1-native-arrays-v1-access-state-v1"
 
     @staticmethod
     def __cost(char):

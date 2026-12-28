@@ -12,6 +12,8 @@ class RunReport:
     failed: int = 0
     synced: bool = False
     sync_failed: bool = False
+    sync_skipped: bool = False
+    pending_sync_documents: int = 0
 
     @property
     def success(self):

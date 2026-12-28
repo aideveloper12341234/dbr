@@ -468,3 +468,231 @@ def test_embedding_token_guard_rejects_entire_batch_before_api_call():
     with pytest.raises(ValueError, match="BGE token safety bound"):
         service.embed(["valid", oversized])
     assert not api.calls
+
+def sharepoint_row(**changes):
+    return {
+        "source_key": "site-ops", "drive_id": "drive-a", "item_id": "item-b",
+        "source_name": "Ops", "file_name": "sample.pdf", "sharepoint_url": "https://example.test/sample.pdf",
+        "size_bytes": 4, "bronze_path": "dbfs:" + PATH, "sha256": hashlib.sha256(b"data").hexdigest(),
+        "incremental_status": "CHANGED", "is_active": True, "last_seen_at": "2026-12-29",
+        "last_modified": "2026-12-25", "discovered_from_page": "page",
+    } | changes
+
+
+def test_sharepoint_file_state_real_columns_and_status_flip_unchanged():
+    from ingestion.chunking.contracts import digest
+    files = Files({PATH: b"data"})
+    spark = Spark([sharepoint_row()])
+    bronze = BronzeSource(spark, NS(files=files), "test.bronze.file_state", ROOT,
+                          source_format="sharepoint_file_state")
+    listed = bronze.list_documents()[0]
+    version = hashlib.sha256(b"data").hexdigest()
+    assert listed == {
+        "document_id": digest(["drive-a", "item-b"]), "path": PATH, "source_version": f"sha256:{version}",
+        "content_sha256": version, "acl_json": "[]", "access_status": "pending_unverified",
+        "arrival_status": "landed", "confirmed_deleted": False,
+        "source_metadata": {"source_key": "site-ops", "drive_id": "drive-a", "item_id": "item-b",
+                            "source_name": "Ops", "file_name": "sample.pdf",
+                            "sharepoint_url": "https://example.test/sample.pdf", "size_bytes": 4},
+    }
+    assert files.downloads == []
+    assert bronze.pin(listed) == listed and bronze.read(listed) == b"data"
+    spark.rows[0].update(incremental_status="UNCHANGED", last_seen_at="2026-12-30")
+    assert bronze.list_documents() == [listed]
+    bronze.assert_current(listed)
+    files.data[PATH] = b"fake"
+    with pytest.raises(ValueError, match="checksum"):
+        bronze.assert_current(listed)
+
+
+def test_sharepoint_file_state_inactive_does_not_infer_deletion():
+    bronze = BronzeSource(Spark([sharepoint_row(is_active=False, incremental_status="REMOVED")]),
+                          NS(files=Files()), "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    [listed] = bronze.list_documents()
+    assert listed["arrival_status"] == "pending" and listed["confirmed_deleted"] is False
+    with pytest.raises(ValueError, match="Only landed"):
+        bronze.read(listed)
+
+
+def test_sharepoint_tracking_byte_hash_fallback_pins_actual_file():
+    files = Files({PATH: b"data"})
+    bronze = BronzeSource(Spark([sharepoint_row(sha256=None)]), NS(files=files),
+                          "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    [listed] = bronze.list_documents()
+    assert listed["source_version"] is None and not files.downloads
+    pinned = bronze.pin(listed)
+    assert pinned["source_version"] == "sha256:" + hashlib.sha256(b"data").hexdigest()
+    bronze.assert_current(pinned)
+    files.data[PATH] = b"fake"
+    with pytest.raises(ValueError, match="manifest changed"):
+        bronze.assert_current(pinned)
+
+
+@pytest.mark.parametrize("change", [{"bronze_path": "dbfs:/Volumes/outside/evil.pdf"},
+                                    {"incremental_status": "UNKNOWN"}, {"is_active": "true"},
+                                    {"sha256": "not-a-hash"}, {"size_bytes": -1}])
+def test_sharepoint_invalid_metadata_quarantine(change):
+    bronze = BronzeSource(Spark([sharepoint_row(**change)]), NS(files=Files()),
+                          "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    assert bronze.list_documents()[0]["manifest_error"] == "INVALID_MANIFEST_METADATA"
+
+
+@pytest.mark.parametrize("change", [{"source_key": None}, {"drive_id": None}, {"item_id": ""}])
+def test_sharepoint_missing_identity_is_fatal(change):
+    bronze = BronzeSource(Spark([sharepoint_row(**change)]), NS(files=Files()),
+                          "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    with pytest.raises(ValueError, match="stable document ID"):
+        bronze.list_documents()
+
+
+def test_sharepoint_duplicate_drive_item_is_fatal_and_size_mismatch_fails():
+    bronze = BronzeSource(Spark([sharepoint_row(), sharepoint_row(source_key="other")]), NS(files=Files()),
+                          "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    with pytest.raises(ValueError, match="duplicate"):
+        bronze.list_documents()
+    bronze = BronzeSource(Spark([sharepoint_row(size_bytes=5)]), NS(files=Files({PATH: b"data"})),
+                          "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    with pytest.raises(ValueError, match="tracking size"):
+        bronze.read(bronze.list_documents()[0])
+
+
+
+def sdk_response_error(status, code=None, method="HEAD"):
+    """Reproduce the pinned SDK's REST exception mapping without any HTTP call."""
+    from databricks.sdk.errors.parser import _Parser
+    from requests import Request, Response
+
+    response = Response()
+    response.status_code = status
+    response.url = "https://example.invalid/api/2.0/fs/files/test"
+    response.request = Request(method, response.url).prepare()
+    response.headers["Content-Type"] = "application/json"
+    response._content = (json.dumps({"error_code": code, "message": "offline test"}).encode()
+                         if code else b"")
+    return _Parser().get_api_error(response)
+
+
+@pytest.mark.parametrize("code", [None, "FILE_NOT_FOUND", "RESOURCE_DOES_NOT_EXIST"])
+def test_checkpoint_first_run_accepts_actual_sdk_notfound(code):
+    from databricks.sdk.errors import NotFound
+
+    class SDKFiles(Files):
+        def get_metadata(self, path):
+            if path not in self.data:
+                error = sdk_response_error(404, code, "HEAD")
+                assert isinstance(error, NotFound) and getattr(error, "status_code", None) is None
+                raise error
+            return super().get_metadata(path)
+
+        def download(self, path):
+            if path not in self.data:
+                error = sdk_response_error(404, code, "GET")
+                assert isinstance(error, NotFound) and getattr(error, "status_code", None) is None
+                raise error
+            return super().download(path)
+
+    store = Artifacts(NS(files=SDKFiles()), "/Volumes/test/gold/chunks")
+    assert store.exists("doc", "version") is False
+    assert store.load("doc", "version") is None
+    path = store.save("doc", "version", {"chunks": ["content"]})
+    assert path and store.exists("doc", "version")
+    assert store.load("doc", "version") == {"chunks": ["content"]}
+
+
+@pytest.mark.parametrize("status,code", [(403, "PERMISSION_DENIED"), (401, None), (500, None)])
+def test_checkpoint_sdk_auth_or_service_failure_remains_fatal(status, code):
+    files = Files()
+    error = sdk_response_error(status, code)
+    def raise_error(path):
+        raise error
+    files.get_metadata = raise_error
+    files.download = raise_error
+    store = Artifacts(NS(files=files), "/Volumes/test/gold/chunks")
+    for action in (lambda: store.exists("doc", "v"), lambda: store.load("doc", "v"),
+                   lambda: store.save("doc", "v", {"content": "x"})):
+        with pytest.raises(type(error)) as caught:
+            action()
+        assert caught.value is error
+    assert not files.data
+
+
+@pytest.mark.parametrize("code", ["typed", "RESOURCE_ALREADY_EXISTS", "FILE_ALREADY_EXISTS"])
+def test_checkpoint_sdk_create_conflict_identical_only(code):
+    from databricks.sdk.errors import AlreadyExists
+    files = Files()
+    upload = files.upload
+    def raced_upload(*args, **kwargs):
+        upload(*args, **kwargs)
+        if code == "typed":
+            raise AlreadyExists("concurrent create")
+        raise sdk_response_error(409, code, "PUT")
+    files.upload = raced_upload
+    store = Artifacts(NS(files=files), "/Volumes/test/gold/chunks")
+    assert store.save("doc", "v", {"content": "x"})
+    assert store.load("doc", "v") == {"content": "x"}
+
+
+def test_checkpoint_unknown_sdk_conflict_is_not_assumed_already_exists():
+    files = Files()
+    error = sdk_response_error(409, None, "PUT")
+    def unrelated_conflict(*args, **kwargs):
+        raise error
+    files.upload = unrelated_conflict
+    store = Artifacts(NS(files=files), "/Volumes/test/gold/chunks")
+    with pytest.raises(type(error)) as caught:
+        store.save("doc", "v", {"content": "x"})
+    assert caught.value is error
+
+
+
+def test_sharepoint_new_status_requires_verified_landed_bytes():
+    files = Files({PATH: b"data"})
+    bronze = BronzeSource(Spark([sharepoint_row(incremental_status="NEW")]), NS(files=files),
+                          "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    [listed] = bronze.list_documents()
+    assert listed["arrival_status"] == "landed" and listed["access_status"] == "pending_unverified"
+    assert bronze.pin(listed) == listed and bronze.read(listed) == b"data"
+    files.data[PATH] = b"fake"
+    with pytest.raises(ValueError, match="checksum"):
+        bronze.read(listed)
+
+
+@pytest.mark.parametrize("prefix", ["", "dbfs:"])
+def test_sharepoint_clean_sibling_paths_excluded_before_identity_validation(prefix):
+    sibling = prefix + ROOT + " - Other/manual.pdf"
+    # Duplicate drive/item from another folder and an out-of-scope row with
+    # invalid identity metadata must not block this document's ingest/recheck.
+    rows = [sharepoint_row(), sharepoint_row(bronze_path=sibling),
+            sharepoint_row(bronze_path=prefix + ROOT + "2/file.pdf", item_id=None)]
+    files = Files({PATH: b"data"})
+    bronze = BronzeSource(Spark(rows), NS(files=files), "test.bronze.file_state",
+                          ROOT, source_format="sharepoint_file_state")
+    [listed] = bronze.list_documents()
+    assert listed["path"] == PATH
+    bronze.assert_current(listed)
+    assert all(path == PATH for path in files.downloads)
+
+
+@pytest.mark.parametrize("bad_path", [
+    ROOT,
+    ROOT + "/",
+    ROOT + "/../other.pdf",
+    "dbfs:" + ROOT + " - Other/../manual.pdf",
+    "Volumes/test/bronze/other/manual.pdf",
+    "/Volumes/test/bronze/other//manual.pdf",
+    "/Volumes/test/bronze/other",
+    "/Volumes/test/bronze/other/file\\wrong.pdf",
+    "/Volumes/test/bronze/other/\nfile.pdf",
+])
+def test_sharepoint_unclean_or_nonfile_path_quarantined_not_silently_excluded(bad_path):
+    bronze = BronzeSource(Spark([sharepoint_row(bronze_path=bad_path)]), NS(files=Files()),
+                          "test.bronze.file_state", ROOT, source_format="sharepoint_file_state")
+    [listed] = bronze.list_documents()
+    assert listed["manifest_error"] == "INVALID_MANIFEST_METADATA"
+
+
+def test_authoritative_manifest_does_not_apply_tracking_scope_exclusion():
+    outside = ROOT + " - Other/manual.pdf"
+    bronze = BronzeSource(Spark([doc(path=outside)]), NS(files=Files()),
+                          "test.bronze.manifest", ROOT)
+    assert bronze.list_documents()[0]["manifest_error"] == "INVALID_MANIFEST_METADATA"

@@ -5,7 +5,7 @@
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-python -m pip install -r ingestion/requirements-dev.txt
+python -m pip install -r ingestion/requirements.txt
 python -m pytest ingestion/tests -q
 ```
 
@@ -21,7 +21,7 @@ Get-Content ingestion/.env | Where-Object { $_ -match '^[A-Z_][A-Z_0-9]*=' } | F
 python ingestion/run.py --check-config
 ```
 
-## 3. Databricks notebook test (approved manifest, volumes and index)
+## 3. Databricks notebook test (approved restricted Gold; existing SharePoint Bronze)
 
 ```python
 %pip install -r /Workspace/<repo-path>/ingestion/requirements.txt
@@ -34,41 +34,44 @@ import sys
 sys.path.insert(0, "/Workspace/<repo-path>")
 os.environ.update({
     "BRONZE_ROOT": "/Volumes/wholesale_ingest_dev/bronze_sharepoint_monarchv1/rttrading_operations_files/Gen Dispatch Documents",
-    "BRONZE_MANIFEST_TABLE": "wholesale_ingest_dev.bronze_sharepoint_monarchv1.rag_document_manifest",  # Proposed; confirm
-    "GOLD_TABLE": "wholesale_gold_rag_dev.rag_solution.alarm_document_chunks",  # Proposed; confirm
-    "INGESTION_STATE_TABLE": "wholesale_gold_rag_dev.rag_solution.alarm_ingestion_state",  # Proposed; confirm
-    "GOLD_ARTIFACT_ROOT": "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output/alarm_document_versions",  # New subdirectory
+    "BRONZE_MANIFEST_TABLE": "wholesale_ingest_dev.bronze_sharepoint_monarchv1.sharepoint_file_state",
+    "BRONZE_SOURCE_FORMAT": "sharepoint_file_state",
+    "RESTRICTED_GOLD_ONLY": "true",  # Confirm approved restricted Gold; no retrieval ACLs yet
+    "GOLD_TABLE": "wholesale_gold_rag_dev.rag_solution.alarm_document_chunks_dev",  # Proposed; confirm
+    "INGESTION_STATE_TABLE": "wholesale_gold_rag_dev.rag_solution.alarm_ingestion_state_dev",  # Proposed; confirm
+    "GOLD_ARTIFACT_ROOT": "/Volumes/wholesale_gold_rag_dev/rag_solution/chunk_data/output/alarm_document_versions_dev",  # New subdirectory
     "EMBEDDING_ENDPOINT": "databricks-bge-large-en",
     "EMBEDDING_DIMENSION": "1024",
     "EMBEDDING_BATCH_SIZE": "100",
-    "INGESTION_RECIPE_VERSION": "v2",  # Bounded chunks + native arrays
-    "VECTOR_SEARCH_ENDPOINT": "<approved-existing-online-standard-endpoint>",  # Required; not discovered
-    "VECTOR_SEARCH_INDEX": "wholesale_gold_rag_dev.rag_solution.alarm_document_chunks_index",  # Proposed; confirm
+    "INGESTION_RECIPE_VERSION": "v3",
+    "VECTOR_SEARCH_ENDPOINT": "",  # Unavailable: skip sync
+    "VECTOR_SEARCH_INDEX": "",
     "ALLOW_MANAGED_OCR": "true",  # Pilot setting; confirm target approval
     "MAX_DOCUMENT_BYTES": "104857600",
 })
 
-from ingestion.run import main
-main(["--check-config"])
+from ingestion.run import main, build_pipeline
+from databricks.sdk import WorkspaceClient
+
+def notebook_builder(config, *, initialize_tables=False):
+    return build_pipeline(config, spark=spark, client=WorkspaceClient(),
+                          initialize_tables=initialize_tables)
+
+assert main(["--check-config"]) == 0
 ```
 
-### First ingestion (create missing tables, approved only)
+### First development ingestion (create missing tables, approved only)
 
 ```python
-main(["--initialize-tables"])
+assert main(["--initialize-tables"], builder=notebook_builder) == 0
 ```
 
 ### Incremental ingestion / repeat test (run twice with unchanged input)
 
 ```python
-main([])
+assert main([], builder=notebook_builder) == 0
 ```
 
-### Retry pending Vector Search synchronization only
-
-```python
-main(["--sync-only"])
-```
 
 ## 4. Databricks Job (repository root, same approved environment variables, one concurrent run)
 
@@ -77,7 +80,7 @@ python -m pip install -r ingestion/requirements.txt
 python ingestion/run.py --check-config
 ```
 
-### First ingestion (create missing tables, approved only)
+### First development ingestion (create missing tables, approved only)
 
 ```bash
 python ingestion/run.py --initialize-tables
@@ -87,10 +90,4 @@ python ingestion/run.py --initialize-tables
 
 ```bash
 python ingestion/run.py
-```
-
-### Sync-only retry
-
-```bash
-python ingestion/run.py --sync-only
 ```

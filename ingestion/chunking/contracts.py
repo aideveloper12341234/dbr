@@ -26,6 +26,18 @@ def canonical_acl(raw: str) -> str:
     return json.dumps(sorted(set(obj)), ensure_ascii=False, separators=(",", ":"))
 
 
+def access_values(doc: dict) -> tuple[str, str]:
+    """No ACL fabrication: unresolved source permissions are explicitly blocked from retrieval."""
+    status = doc.get("access_status", "verified")
+    if status == "pending_unverified":
+        if doc.get("acl_json") != "[]":
+            raise ValueError("Unverified access must not carry invented permissions")
+        return status, "[]"
+    if status != "verified":
+        raise ValueError("Unknown access status")
+    return status, canonical_acl(doc["acl_json"])
+
+
 def vector_checked(vector, dimension: int) -> list[float]:
     if not isinstance(vector, (list, tuple)) or len(vector) != dimension:
         raise ValueError("Incorrect embedding dimension")
@@ -52,7 +64,8 @@ def publication_fingerprint(doc: dict, source_version: str, recipe: str, model: 
     return digest({
         "document_id": doc["document_id"], "version": source_version,
         "sha256": doc.get("content_sha256"), "path": doc["path"],
-        "acl": canonical_acl(doc["acl_json"]), "recipe": recipe, "model": model,
+        "access": access_values(doc), "source_metadata": doc.get("source_metadata", {}),
+        "recipe": recipe, "model": model,
         "dimension": dimension, "code_pattern": code_pattern,
     })
 
@@ -62,6 +75,10 @@ def gold_rows(doc: dict, fingerprint: str, source_version: str, chunks: list[dic
               recipe: str, model: str) -> list[dict]:
     if not chunks or len(chunks) != len(vectors):
         raise ValueError("Chunk/vector count mismatch")
+    access_status, acl_json = access_values(doc)
+    source_metadata = doc.get("source_metadata", {})
+    if not isinstance(source_metadata, dict):
+        raise ValueError("Invalid source metadata")
     rows = []
     for ordinal, (chunk, vector) in enumerate(zip(chunks, vectors)):
         text = chunk_text(chunk)
@@ -71,7 +88,7 @@ def gold_rows(doc: dict, fingerprint: str, source_version: str, chunks: list[dic
         if not isinstance(metadata, dict):
             raise ValueError("Invalid chunk source metadata")
         metadata = dict(metadata, source_id=doc["document_id"], source_version=source_version,
-                        source_path=doc["path"])
+                        source_path=doc["path"], source_tracking=source_metadata, access_status=access_status)
         source_name = metadata.get("document_name") or doc["path"].rsplit("/", 1)[-1]
         if not isinstance(source_name, str) or not source_name.strip():
             raise ValueError("Invalid source name")
@@ -80,7 +97,8 @@ def gold_rows(doc: dict, fingerprint: str, source_version: str, chunks: list[dic
                      content=[x.strip() for x in chunk["content"] if x.strip()],
                      ingestion_publication={"recipe": recipe, "model": model,
                                             "dimension": dimension, "code_pattern": code_pattern,
-                                            "content_sha256": doc.get("content_sha256")})
+                                            "content_sha256": doc.get("content_sha256"), "access_status": access_status,
+                                            "source_metadata": source_metadata})
         codes = sorted({match.group(0).upper() for match in re.finditer(code_pattern, text, re.I)
                         if match.group(0).strip()})
         alarm = chunk.get("alarm_name")
@@ -93,7 +111,8 @@ def gold_rows(doc: dict, fingerprint: str, source_version: str, chunks: list[dic
             "artifact_path": artifact_path, "content": text,
             "chunk_json": json.dumps(chunk, ensure_ascii=False, allow_nan=False),
             "embedding": vector_checked(vector, dimension),
-            "source_path": doc["path"], "acl_json": canonical_acl(doc["acl_json"]), "acl_principals": json.loads(canonical_acl(doc["acl_json"])),
+            "source_path": doc["path"], "access_status": access_status,
+            "acl_json": acl_json, "acl_principals": json.loads(acl_json),
             "alarm_code": alarm or "", "equipment_codes": json.dumps(codes, separators=(",", ":")), "equipment_code_values": codes,
             "chunk_number": ordinal, "source_name": source_name,
         })

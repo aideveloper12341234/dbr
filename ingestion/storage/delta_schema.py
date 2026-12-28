@@ -9,7 +9,8 @@ GOLD_FIELDS = {
     "chunk_id": "string", "document_id": "string", "source_version": "string",
     "fingerprint": "string", "artifact_path": "string", "content": "string",
     "chunk_json": "string", "embedding": "array<float>", "source_path": "string",
-    "acl_json": "string", "acl_principals": "array<string>", "alarm_code": "string",
+    "access_status": "string", "acl_json": "string", "acl_principals": "array<string>",
+    "alarm_code": "string",
     "equipment_codes": "string", "equipment_code_values": "array<string>",
     "chunk_number": "bigint", "source_name": "string",
 }

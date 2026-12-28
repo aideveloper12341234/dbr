@@ -3,7 +3,7 @@ import hashlib
 import logging
 from pathlib import PurePosixPath
 
-from ingestion.chunking.contracts import canonical_acl, chunk_text, digest, vector_checked
+from ingestion.chunking.contracts import access_values, chunk_text, digest, vector_checked
 from ingestion.chunking.token_budget import TokenBudget
 
 log = logging.getLogger(__name__)
@@ -18,9 +18,11 @@ class DocumentProcessor:
         self.__artifacts = artifacts
 
     def process(self, doc, version, fingerprint):
+        access_status, acl_json = access_values(doc)
         base = {"document_id": doc["document_id"], "fingerprint": fingerprint,
                 "source_version": version, "source_path": doc["path"],
-                "acl_json": canonical_acl(doc["acl_json"]),
+                "acl_json": acl_json, "access_status": access_status,
+                "source_metadata": doc.get("source_metadata", {}),
                 "content_sha256": doc.get("content_sha256"),
                 "recipe": self.__cfg.recipe_version, "model": self.__cfg.embedding_endpoint,
                 "dimension": self.__cfg.embedding_dimension,

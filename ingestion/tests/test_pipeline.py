@@ -118,6 +118,9 @@ class Gold:
         row = self.data[key][0]
         return {"fingerprint": row["fingerprint"], "artifact_path": row["artifact_path"], "deleted": False}
 
+    def has_unverified(self):
+        return any(row["access_status"] != "verified" for rows in self.data.values() for row in rows)
+
     def publications(self):
         return [dict(document_id=key, fingerprint=rows[0]["fingerprint"],
                      artifact_path=rows[0]["artifact_path"]) for key, rows in self.data.items()]
@@ -697,3 +700,99 @@ def test_recipe_includes_internal_chunking_and_schema_contract():
     from ingestion.chunking.token_budget import TokenBudget
     cfg = Config.from_env(ENV)
     assert cfg.recipe_version == ENV["INGESTION_RECIPE_VERSION"] + "|" + TokenBudget.RECIPE
+
+
+
+def test_actual_sharepoint_state_job_first_repeat_changed_no_index(rig):
+    from io import BytesIO
+    import docx
+    from ingestion.source.bronze import BronzeSource
+    from ingestion.readers.document_reader import DocumentReader
+    from ingestion.chunking.contracts import digest
+    from test_services import Spark, Files
+
+    cfg = Config.from_env(ENV | {
+        "BRONZE_MANIFEST_TABLE": "test.raw.sharepoint_file_state",
+        "BRONZE_SOURCE_FORMAT": "sharepoint_file_state",
+        "RESTRICTED_GOLD_ONLY": "true",
+        "VECTOR_SEARCH_ENDPOINT": "", "VECTOR_SEARCH_INDEX": "",
+    })
+    path = cfg.bronze_root + "/manual.docx"
+
+    def word_bytes(text):
+        document = docx.Document()
+        document.add_paragraph(text)
+        out = BytesIO()
+        document.save(out)
+        return out.getvalue()
+
+    first = word_bytes("SharePoint alarm P-101")
+    raw = {"source_key": "ops-site", "drive_id": "drive-1", "item_id": "item-1",
+           "source_name": "Operations", "file_name": "manual.docx",
+           "sharepoint_url": "https://example.test/manual.docx",
+           "size_bytes": len(first), "bronze_path": "dbfs:" + path,
+           "sha256": hashlib.sha256(first).hexdigest(),
+           "incremental_status": "NEW", "is_active": True, "last_modified": "2026-12-25",
+           "last_seen_at": "2026-12-29", "discovered_from_page": "page"}
+    spark = Spark([raw])
+    files = Files({path: first})
+    source = BronzeSource(spark, SimpleNamespace(files=files), cfg.manifest_table, cfg.bronze_root,
+                          source_format=cfg.source_format)
+    reader = DocumentReader(lambda _: pytest.fail("Native document should not need OCR"))
+    pipeline = IngestionPipeline(cfg, source, reader, rig.embed, rig.artifacts, rig.gold, rig.state, None)
+    key = digest(["drive-1", "item-1"])
+
+    report = pipeline.run()
+    assert report.success and report.published == 1 and report.sync_skipped
+    assert report.pending_sync_documents == 1 and not report.synced and rig.index.calls == 0
+    row = rig.gold.data[key][0]
+    assert row["access_status"] == "pending_unverified"
+    assert row["acl_json"] == "[]" and row["acl_principals"] == []
+    assert row["content"] == "SharePoint alarm P-101"
+    assert json.loads(row["chunk_json"])["document_metadata"]["source_tracking"]["source_key"] == "ops-site"
+    old_id = row["chunk_id"]
+
+    raw.update(incremental_status="UNCHANGED", last_seen_at="2026-12-30")
+    before = len(files.downloads), rig.embed.calls, rig.gold.commits
+    report = pipeline.run()
+    assert report.success and report.unchanged == 1 and report.sync_skipped
+    assert before == (len(files.downloads), rig.embed.calls, rig.gold.commits)
+
+    changed = word_bytes("Changed alarm P-102")
+    files.data[path] = changed
+    raw.update(sha256=hashlib.sha256(changed).hexdigest(), size_bytes=len(changed),
+               incremental_status="CHANGED")
+    report = pipeline.run()
+    assert report.success and report.published == 1 and report.pending_sync_documents == 1
+    assert rig.gold.data[key][0]["chunk_id"] == old_id
+    assert rig.gold.data[key][0]["content"] == "Changed alarm P-102"
+    assert rig.embed.calls == 2 and rig.gold.commits == 2
+
+    raw.update(is_active=False, incremental_status="REMOVED")
+    report = pipeline.run()
+    assert report.success and report.deleted == 0
+    assert key in rig.gold.data and rig.index.calls == 0
+
+
+def test_unverified_dataset_never_syncs_even_if_index_adapter_injected(rig):
+    cfg = Config.from_env(ENV | {
+        "BRONZE_SOURCE_FORMAT": "sharepoint_file_state", "RESTRICTED_GOLD_ONLY": "true",
+        "VECTOR_SEARCH_ENDPOINT": "", "VECTOR_SEARCH_INDEX": "",
+    })
+    rig.source.put("A", b"Restricted alarm", acl="[]")
+    rig.source.docs["A"]["access_status"] = "pending_unverified"
+    rig.source.docs["A"]["source_metadata"] = {"source_key": "ops"}
+    report = rig.pipeline(cfg).run()
+    assert report.success and report.sync_skipped and not report.synced
+    assert rig.index.calls == 0 and rig.state.pending
+
+
+def test_tracking_config_requires_restriction_and_no_index():
+    values = ENV | {"BRONZE_SOURCE_FORMAT": "sharepoint_file_state",
+                    "VECTOR_SEARCH_ENDPOINT": "", "VECTOR_SEARCH_INDEX": ""}
+    with pytest.raises(ValueError, match="RESTRICTED_GOLD_ONLY"):
+        Config.from_env(values)
+    with pytest.raises(ValueError, match="Leave Vector Search"):
+        Config.from_env(values | {"RESTRICTED_GOLD_ONLY": "true", "VECTOR_SEARCH_ENDPOINT": "bad-ep",
+                                  "VECTOR_SEARCH_INDEX": "test.gold.idx"})
+    assert Config.from_env(values | {"RESTRICTED_GOLD_ONLY": "true"}).index_endpoint == ""

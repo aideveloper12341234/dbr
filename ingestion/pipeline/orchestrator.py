@@ -1,7 +1,7 @@
 """Daily incremental ingestion; pure orchestration with injected services."""
 import json
 import logging
-from ingestion.chunking.contracts import canonical_acl, digest, gold_rows, publication_fingerprint
+from ingestion.chunking.contracts import access_values, digest, gold_rows, publication_fingerprint
 from ingestion.pipeline.run_report import RunReport
 from ingestion.pipeline.document_processor import DocumentProcessor
 
@@ -65,10 +65,22 @@ class IngestionPipeline:
         try:
             self.__reconcile(report)
             pending = self.__state.sync_pending()
+            report.pending_sync_documents = len(pending)
+            # Gold ingestion does not depend on an index. Never clear pending
+            # tokens without a successful approved sync. Never index unverified ACLs.
+            if self.__index is None:
+                report.sync_skipped = True
+                log.info("Vector Search skipped: no approved endpoint; Gold remains available")
+                return
+            if self.__gold.has_unverified():
+                report.sync_skipped = True
+                log.warning("Vector Search skipped: unverified source access")
+                return
             if pending:
                 self.__index.sync()
                 self.__state.mark_synced(pending)
                 report.synced = True
+                report.pending_sync_documents = len(self.__state.sync_pending())
         except Exception as exc:
             log.error("index_sync_failed error=%s", type(exc).__name__)
             report.sync_failed = True
@@ -170,14 +182,14 @@ class IngestionPipeline:
             chunks = [json.loads(row["chunk_json"]) for row in rows]
             publication = chunks[0].get("ingestion_publication")
             if (not isinstance(publication, dict)
-                    or set(publication) != {"recipe", "model", "dimension", "code_pattern", "content_sha256"}
+                    or set(publication) != {"recipe", "model", "dimension", "code_pattern", "content_sha256", "access_status", "source_metadata"}
                     or any(chunk.get("ingestion_publication") != publication for chunk in chunks)):
                 raise ValueError("Gold publication metadata missing or inconsistent; explicit migration required")
             first = rows[0]
             payload = {
                 "document_id": key, "fingerprint": fingerprint,
                 "source_version": first["source_version"], "source_path": first["source_path"],
-                "acl_json": canonical_acl(first["acl_json"]),
+                "acl_json": first["acl_json"],
                 **publication,
                 "count": len(chunks), "chunks": chunks,
                 "vectors": [row["embedding"] for row in rows],
@@ -185,7 +197,8 @@ class IngestionPipeline:
         if payload.get("document_id") != key or payload.get("fingerprint") != fingerprint:
             raise ValueError("Committed checkpoint identity mismatch")
         doc = {"document_id": key, "path": payload["source_path"], "acl_json": payload["acl_json"],
-               "content_sha256": payload.get("content_sha256")}
+               "content_sha256": payload.get("content_sha256"), "access_status": payload["access_status"],
+               "source_metadata": payload.get("source_metadata", {})}
         rows = self.__validated_rows(doc, payload["source_version"], fingerprint,
                                      payload, expected_path, current_recipe=False)
         self.__gold.verify(key, rows)
@@ -204,9 +217,11 @@ class IngestionPipeline:
                     or not isinstance(config["recipe"], str) or not config["recipe"]
                     or not isinstance(config["code_pattern"], str) or not config["code_pattern"]):
                 raise ValueError("Invalid recovered publication configuration")
+        access_status, acl_json = access_values(doc)
         expected = {"document_id": doc["document_id"], "fingerprint": fingerprint,
                     "source_version": version, "source_path": doc["path"],
-                    "acl_json": canonical_acl(doc["acl_json"]),
+                    "acl_json": acl_json, "access_status": access_status,
+                    "source_metadata": doc.get("source_metadata", {}),
                     "content_sha256": doc.get("content_sha256"), **config}
         if any(payload.get(key) != val for key, val in expected.items()):
             raise ValueError("Checkpoint metadata mismatch")

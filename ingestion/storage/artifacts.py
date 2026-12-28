@@ -4,6 +4,7 @@ import json
 import posixpath
 from contextlib import closing
 from io import BytesIO
+from databricks.sdk.errors import AlreadyExists, NotFound, ResourceAlreadyExists, PermissionDenied, Unauthenticated
 
 
 class Artifacts:
@@ -14,15 +15,23 @@ class Artifacts:
 
     @staticmethod
     def __exists_conflict(exc: Exception) -> bool:
-        return (isinstance(exc, FileExistsError)
-                or getattr(exc, "status_code", None) == 409
-                or getattr(exc, "error_code", None) in {"RESOURCE_ALREADY_EXISTS", "ALREADY_EXISTS"})
+        if isinstance(exc, (PermissionDenied, Unauthenticated, PermissionError)) or getattr(exc, "status_code", None) in {401, 403}:
+            return False
+        # Only explicit existence conflicts qualify; unrelated HTTP 409s are
+        # not evidence that a concurrent create wrote the same artifact.
+        return (isinstance(exc, (FileExistsError, AlreadyExists, ResourceAlreadyExists))
+                or getattr(exc, "error_code", None) in {
+                    "RESOURCE_ALREADY_EXISTS", "ALREADY_EXISTS", "FILE_ALREADY_EXISTS"})
 
     @staticmethod
     def __missing(exc: Exception) -> bool:
-        return (isinstance(exc, FileNotFoundError)
+        if isinstance(exc, (PermissionDenied, Unauthenticated, PermissionError)) or getattr(exc, "status_code", None) in {401, 403}:
+            return False
+        # SDK 0.180.0 maps empty HEAD 404 responses and FILE_NOT_FOUND to
+        # typed NotFound, often without a status_code or error_code attribute.
+        return (isinstance(exc, (FileNotFoundError, NotFound))
                 or getattr(exc, "status_code", None) == 404
-                or getattr(exc, "error_code", None) in {"NOT_FOUND", "RESOURCE_DOES_NOT_EXIST"})
+                or getattr(exc, "error_code", None) in {"NOT_FOUND", "RESOURCE_DOES_NOT_EXIST", "FILE_NOT_FOUND"})
     def __init__(self, client, root: str):
         if not root.startswith("/Volumes/") or posixpath.normpath(root) != root.rstrip("/"):
             raise ValueError("Artifact root must be a normalized Unity Catalog volume path")

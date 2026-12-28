@@ -37,15 +37,19 @@ def build_pipeline(config, *, spark=None, client=None, initialize_tables=False):
     state = StateStore(spark, config.state_table)
     gold.ensure_schema(create=initialize_tables)
     state.ensure_schema(create=initialize_tables)
+    # No Vector Search endpoint is available yet. The ingestion path stays
+    # independent; keep pending sync state and never expose unresolved ACLs.
+    index = (IndexSynchronizer(client, spark, config.index_endpoint, config.index_name,
+                               config.gold_table, config.embedding_dimension)
+             if config.index_endpoint and config.source_format == "manifest" else None)
     return IngestionPipeline(
         config, BronzeSource(spark, client, config.manifest_table, config.bronze_root,
-                             config.max_document_bytes),
+                             config.max_document_bytes, source_format=config.source_format),
         DocumentReader(ocr.extract),
         EmbeddingService(client, config.embedding_endpoint, config.embedding_dimension,
                          config.embedding_batch_size),
         Artifacts(client, config.artifact_root), gold, state,
-        IndexSynchronizer(client, spark, config.index_endpoint, config.index_name,
-                          config.gold_table, config.embedding_dimension),
+        index,
     )
 
 

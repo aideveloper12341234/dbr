@@ -27,6 +27,12 @@ class GoldStore:
     def ensure_schema(self, create: bool = False) -> None:
         _ensure(self.__spark, self.__name, GOLD_FIELDS, create, cdf=True)
 
+    def has_unverified(self) -> bool:
+        """Block search synchronization if any persisted row lacks verified access."""
+        return bool(self.__spark.sql(
+            f"SELECT 1 FROM {self.__table} WHERE access_status IS NULL "
+            "OR access_status <> 'verified' LIMIT 1").collect())
+
     def publications(self) -> list[dict]:
         """Enumerate committed generations without assuming absent documents were deleted."""
         rows = [_row(row) for row in self.__spark.sql(
@@ -79,7 +85,7 @@ class GoldStore:
                 self.__validate(found, document_id, wanted["fingerprint"], wanted["artifact_path"])
                 self.__validate(wanted, document_id, wanted["fingerprint"], wanted["artifact_path"])
                 if (json.loads(found["chunk_json"]) != json.loads(wanted["chunk_json"])
-                        or canonical_acl(found["acl_json"]) != canonical_acl(wanted["acl_json"])
+                        or self.__acl(found) != self.__acl(wanted)
                         or sorted(json.loads(found["equipment_codes"])) != sorted(json.loads(wanted["equipment_codes"]))):
                     raise StorageConflict("Gold readback structured metadata differs")
                 if self.__float32(found["embedding"]) != self.__float32(wanted["embedding"]):
@@ -113,7 +119,7 @@ class GoldStore:
             raise ValueError("Chunk ordinals must be contiguous and document-local")
         if rows:
             identity = {(row["source_version"], row["source_path"], row["source_name"],
-                         canonical_acl(row["acl_json"])) for row in rows}
+                         row["access_status"], self.__acl(row)) for row in rows}
             if len(identity) != 1:
                 raise ValueError("Chunk source and permission metadata must match the document generation")
 
@@ -146,10 +152,7 @@ class GoldStore:
             raise ValueError("Structured chunk_json is missing content")
         if any(not isinstance(part, str) for part in chunk["content"]) or row["content"] != "\n".join(chunk["content"]):
             raise ValueError("Searchable text differs from chunk_json")
-        acl = json.loads(canonical_acl(row["acl_json"]))
-        principals = row["acl_principals"]
-        if not isinstance(principals, list) or principals != acl:
-            raise ValueError("acl_principals must match canonical authoritative ACL exactly")
+        self.__acl(row)
         if row["alarm_code"] is not None and not isinstance(row["alarm_code"], str):
             raise ValueError("alarm_code must be a string or null")
         codes = json.loads(row["equipment_codes"])
@@ -161,6 +164,21 @@ class GoldStore:
                 or native_codes != codes):
             raise ValueError("equipment_code_values must match canonical exact code IDs")
         self.__float32(row["embedding"])
+
+    @staticmethod
+    def __acl(row: dict) -> str:
+        status = row["access_status"]
+        principals = row["acl_principals"]
+        if status == "pending_unverified":
+            if row["acl_json"] != "[]" or not isinstance(principals, list) or principals != []:
+                raise ValueError("Unverified access must not contain any asserted principal")
+            return "[]"
+        if status != "verified":
+            raise ValueError("Invalid Gold access_status")
+        canonical = canonical_acl(row["acl_json"])
+        if not isinstance(principals, list) or principals != json.loads(canonical):
+            raise ValueError("acl_principals must match canonical authoritative ACL exactly")
+        return canonical
 
     @staticmethod
     def __float32(vector: Any) -> list[float]:
@@ -191,9 +209,9 @@ class GoldStore:
             MERGE INTO {self.__table} AS t
             USING (
               WITH existing AS (
-                SELECT * FROM {self.__table} WHERE document_id = :document_id
+                SELECT {columns} FROM {self.__table} WHERE document_id = :document_id
               ), incoming AS (
-                SELECT * FROM `{view}` WHERE document_id = :document_id
+                SELECT {columns} FROM `{view}` WHERE document_id = :document_id
               ), eligible AS (
                 SELECT COUNT(*) AS n FROM existing
                 HAVING (:expected_fingerprint IS NULL AND COUNT(*) = 0)

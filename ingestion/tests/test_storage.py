@@ -80,6 +80,8 @@ class SparkDouble:
         doc = args.get("document_id")
         if sql.startswith("DESCRIBE DETAIL"):
             return Result([{"format": "delta", "properties": {"delta.enableChangeDataFeed": str(self.cdf).lower()}}])
+        if sql.startswith("SELECT 1 FROM") and "access_status IS NULL OR access_status <> 'verified' LIMIT 1" in sql:
+            return Result([{"1": 1}] if any(row.get("access_status") != "verified" for row in self.gold.values()) else [])
         if sql.startswith("SELECT DISTINCT document_id, fingerprint, artifact_path"):
             values = {(r["document_id"], r["fingerprint"], r["artifact_path"]) for r in self.gold.values()}
             return Result([dict(document_id=d, fingerprint=f, artifact_path=p) for d, f, p in sorted(values)])
@@ -101,7 +103,10 @@ class SparkDouble:
             assert "WHEN NOT MATCHED AND NOT s.delete_row THEN INSERT" in sql
             assert "WHEN NOT MATCHED BY SOURCE" not in sql
             assert sql.count("MERGE INTO") == 1
-            view = re.search(r"SELECT \* FROM `(alarm_gold_stage_\w+)`", sql).group(1)
+            columns = ", ".join(f"`{key}`" for key in GOLD_FIELDS)
+            table = ".".join(f"`{part}`" for part in GOLD.split("."))
+            assert f"SELECT {columns} FROM {table} WHERE document_id = :document_id" in sql
+            view = re.search(r"SELECT " + re.escape(columns) + r" FROM `(alarm_gold_stage_\w+)`", sql).group(1)
             incoming = {r["chunk_id"]: r for r in self.views[view]}
             assert all(r["document_id"] == doc for r in incoming.values())
             expected = args["expected_fingerprint"]
@@ -164,7 +169,7 @@ def row(doc, fingerprint, ordinal=0, **updates):
     value = dict(document_id=doc, chunk_id=f"{doc}/{ordinal}", source_version=fingerprint,
                  fingerprint=fingerprint, artifact_path=f"/Volumes/c/s/v/{doc}/{fingerprint}.json",
                  content=text, chunk_json=json.dumps({"content": [text]}), embedding=[1.0] + [0.0] * 1023,
-                 source_path=f"/Volumes/c/s/b/{doc}.pdf", acl_json='["group-1"]',
+                 source_path=f"/Volumes/c/s/b/{doc}.pdf", access_status="verified", acl_json='["group-1"]',
                  acl_principals=["group-1"], alarm_code="A-001",
                  equipment_codes='["E-123"]', equipment_code_values=["E-123"],
                  chunk_number=ordinal, source_name=f"{doc}.pdf")
@@ -481,10 +486,75 @@ def test_empty_equipment_set_is_valid_but_acl_must_remain_nonempty():
     assert spark.gold["A/0"]["equipment_code_values"] == []
 
 
-@pytest.mark.parametrize("column", ["acl_principals", "equipment_code_values"])
+@pytest.mark.parametrize("column", ["access_status", "acl_principals", "equipment_code_values"])
 def test_old_schema_requires_explicit_reviewed_migration_even_with_create_flag(column):
     spark = SparkDouble()
     spark.schemas[GOLD].pop(column)
     with pytest.raises(RuntimeError, match="explicit reviewed migration"):
         GoldStore(spark, GOLD).ensure_schema(create=True)
     assert not any("ALTER TABLE" in sql or "CREATE TABLE" in sql for sql, _ in spark.calls)
+
+
+def test_unverified_rows_may_be_published_without_fabricated_principals_but_block_search():
+    spark = SparkDouble()
+    gold = GoldStore(spark, GOLD)
+    assert not gold.has_unverified()
+    publish(gold, "verified", "v1", 1)
+    assert not gold.has_unverified()
+    incoming = row("unknown", "v1", access_status="pending_unverified", acl_json="[]", acl_principals=[])
+    gold.publish("unknown", "v1", incoming["artifact_path"], [incoming], None)
+    assert gold.verify("unknown", [incoming])
+    assert gold.has_unverified()
+    assert spark.gold["unknown/0"]["acl_principals"] == []
+    resolved = row("unknown", "v2")
+    gold.publish("unknown", "v2", resolved["artifact_path"], [resolved], "v1")
+    assert not gold.has_unverified()
+
+
+@pytest.mark.parametrize("changes", [
+    {"access_status": None}, {"access_status": "public"}, {"access_status": "VERIFIED"},
+    {"access_status": "pending_unverified"},
+    {"access_status": "pending_unverified", "acl_json": "[]", "acl_principals": ["group-1"]},
+    {"access_status": "pending_unverified", "acl_json": '["*"]', "acl_principals": []},
+    {"access_status": "pending_unverified", "acl_json": None, "acl_principals": []},
+    {"access_status": "verified", "acl_json": "[]", "acl_principals": []},
+])
+def test_invalid_access_status_or_unverified_principal_fails_before_publication(changes):
+    spark = SparkDouble()
+    gold = GoldStore(spark, GOLD)
+    incoming = row("A", "v1", **changes)
+    with pytest.raises(ValueError):
+        gold.publish("A", "v1", incoming["artifact_path"], [incoming], None)
+    assert not spark.gold
+
+
+def test_mixed_access_status_within_document_is_rejected():
+    spark = SparkDouble()
+    gold = GoldStore(spark, GOLD)
+    incoming = [row("A", "v1"), row("A", "v1", 1, access_status="pending_unverified",
+                                    acl_json="[]", acl_principals=[])]
+    with pytest.raises(ValueError, match="permission metadata"):
+        gold.publish("A", "v1", incoming[0]["artifact_path"], incoming, None)
+    assert not spark.gold
+
+
+@pytest.mark.parametrize("status", [None, "unknown", "pending_unverified"])
+def test_has_unverified_fails_closed_for_null_and_unrecognized_persisted_status(status):
+    spark = SparkDouble()
+    gold = GoldStore(spark, GOLD)
+    publish(gold, "A", "v1", 1)
+    spark.gold["A/0"]["access_status"] = status
+    assert gold.has_unverified()
+
+
+def test_merge_explicit_projection_handles_reordered_preexisting_gold_columns():
+    spark = SparkDouble()
+    spark.schemas[GOLD] = dict(reversed(list(GOLD_FIELDS.items())))
+    gold = GoldStore(spark, GOLD)
+    gold.ensure_schema()
+    initial = [row("A", "v1"), row("A", "v1", 1)]
+    gold.publish("A", "v1", initial[0]["artifact_path"], initial, None)
+    updated = [row("A", "v2")]
+    gold.publish("A", "v2", updated[0]["artifact_path"], updated, "v1")
+    assert gold.verify("A", updated)
+    assert len(spark.gold) == 1
