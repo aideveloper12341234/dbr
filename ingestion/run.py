@@ -10,18 +10,19 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from ingestion.config import Config
-from ingestion.pipeline import IngestionPipeline
+from ingestion.pipeline.orchestrator import IngestionPipeline
 
 
 def build_pipeline(config, *, spark=None, client=None, initialize_tables=False):
     # Imports are local to ensure --check-config and offline unit tests don't touch Databricks.
-    from ingestion.source import BronzeSource
-    from ingestion.readers import DocumentReader
-    from ingestion.ocr import ManagedOCR, OCRServiceError
-    from ingestion.embeddings import EmbeddingService
-    from ingestion.artifacts import Artifacts
-    from ingestion.storage import GoldStore, StateStore
-    from ingestion.indexing import IndexSynchronizer
+    from ingestion.source.bronze import BronzeSource
+    from ingestion.readers.document_reader import DocumentReader
+    from ingestion.ocr.managed_ocr import ManagedOCR
+    from ingestion.embeddings.service import EmbeddingService
+    from ingestion.storage.artifacts import Artifacts
+    from ingestion.storage.gold_store import GoldStore
+    from ingestion.storage.state_store import StateStore
+    from ingestion.indexing.synchronizer import IndexSynchronizer
 
     if spark is None:
         from pyspark.sql import SparkSession
@@ -30,22 +31,7 @@ def build_pipeline(config, *, spark=None, client=None, initialize_tables=False):
         from databricks.sdk import WorkspaceClient
         client = WorkspaceClient()
 
-    ocr = ManagedOCR(spark)
-
-    def recognize(blob):
-        if not config.allow_managed_ocr:
-            raise RuntimeError("Managed OCR has not been approved")
-        from time import sleep
-        for attempt in range(3):
-            try:
-                return ocr.extract(blob)
-            except OCRServiceError as exc:
-                cause = exc.__cause__
-                transient = isinstance(cause, (TimeoutError, ConnectionError)) or (
-                    getattr(cause, "status_code", None) in {408, 429, 500, 502, 503, 504})
-                if attempt == 2 or not transient:
-                    raise
-                sleep(2 ** attempt)
+    ocr = ManagedOCR(spark, enabled=config.allow_managed_ocr)
 
     gold = GoldStore(spark, config.gold_table)
     state = StateStore(spark, config.state_table)
@@ -54,7 +40,7 @@ def build_pipeline(config, *, spark=None, client=None, initialize_tables=False):
     return IngestionPipeline(
         config, BronzeSource(spark, client, config.manifest_table, config.bronze_root,
                              config.max_document_bytes),
-        DocumentReader(recognize),
+        DocumentReader(ocr.extract),
         EmbeddingService(client, config.embedding_endpoint, config.embedding_dimension,
                          config.embedding_batch_size),
         Artifacts(client, config.artifact_root), gold, state,
@@ -83,7 +69,7 @@ def main(argv=None, *, env=None, builder=build_pipeline, output=print):
             output("Configuration valid (no Databricks calls)")
             return 0
         pipeline = builder(config, initialize_tables=args.initialize_tables)
-        report = pipeline.sync_only() if args.sync_only else pipeline.run()
+        report = pipeline.run(sync_only=args.sync_only)
         output(json.dumps(report.as_dict(), sort_keys=True))
         return 0 if report.success else 1
     except Exception as exc:

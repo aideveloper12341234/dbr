@@ -4,6 +4,8 @@ import struct
 import time
 from numbers import Real
 
+from ingestion.chunking.token_budget import TokenBudget
+
 
 class EmbeddingService:
     def __init__(self, client, endpoint: str, dimension: int = 1024, batch_size: int = 100,
@@ -40,13 +42,18 @@ class EmbeddingService:
         vector = [float(x) for x in raw]
         if not all(math.isfinite(x) and abs(x) <= 3.4028234e38 for x in vector):
             raise ValueError("Nonfinite or out-of-range embedding")
-        if not any(struct.pack("!f", x) not in {b"\x00" * 4, b"\x80\x00\x00\x00"} for x in vector):
+        # Gold uses array<float>; persist exactly the same IEEE-754 float32
+        # representation in checkpoints to make recovery reproducible.
+        vector = [struct.unpack("!f", struct.pack("!f", x))[0] for x in vector]
+        if not any(vector):
             raise ValueError("Zero embedding after float32 conversion")
         return vector
 
     def embed(self, texts: list[str]) -> list[list[float]]:
-        if not texts or any(not isinstance(x, str) or not x.strip() for x in texts):
+        if not isinstance(texts, list) or not texts or any(not isinstance(x, str) or not x.strip() for x in texts):
             raise ValueError("Embedding input must be nonempty searchable text")
+        if any(not TokenBudget.fits(text) for text in texts):
+            raise ValueError("Embedding input exceeds BGE token safety bound")
         output = []
         for offset in range(0, len(texts), self.__batch_size):
             batch = texts[offset:offset + self.__batch_size]

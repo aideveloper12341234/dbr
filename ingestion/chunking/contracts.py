@@ -5,6 +5,7 @@ import math
 import re
 import struct
 from typing import Any
+from ingestion.chunking.token_budget import TokenBudget
 
 
 def digest(value: Any) -> str:
@@ -33,7 +34,7 @@ def vector_checked(vector, dimension: int) -> list[float]:
         raise ValueError("Invalid float32 embedding value")
     if not any(struct.pack("!f", float(x)) not in {b"\x00" * 4, b"\x80\x00\x00\x00"} for x in vector):
         raise ValueError("Zero embedding after float32 conversion")
-    return [float(x) for x in vector]
+    return [struct.unpack("!f", struct.pack("!f", float(x)))[0] for x in vector]
 
 
 def chunk_text(chunk: dict) -> str:
@@ -46,13 +47,26 @@ def chunk_text(chunk: dict) -> str:
     return text
 
 
+def publication_fingerprint(doc: dict, source_version: str, recipe: str, model: str,
+                            dimension: int, code_pattern: str) -> str:
+    return digest({
+        "document_id": doc["document_id"], "version": source_version,
+        "sha256": doc.get("content_sha256"), "path": doc["path"],
+        "acl": canonical_acl(doc["acl_json"]), "recipe": recipe, "model": model,
+        "dimension": dimension, "code_pattern": code_pattern,
+    })
+
+
 def gold_rows(doc: dict, fingerprint: str, source_version: str, chunks: list[dict],
-              vectors: list, artifact_path: str, dimension: int, code_pattern: str) -> list[dict]:
+              vectors: list, artifact_path: str, dimension: int, code_pattern: str,
+              recipe: str, model: str) -> list[dict]:
     if not chunks or len(chunks) != len(vectors):
         raise ValueError("Chunk/vector count mismatch")
     rows = []
     for ordinal, (chunk, vector) in enumerate(zip(chunks, vectors)):
         text = chunk_text(chunk)
+        if not TokenBudget.fits(text):
+            raise ValueError('Chunk exceeds conservative BGE token budget')
         metadata = chunk.get("document_metadata", {})
         if not isinstance(metadata, dict):
             raise ValueError("Invalid chunk source metadata")
@@ -63,8 +77,12 @@ def gold_rows(doc: dict, fingerprint: str, source_version: str, chunks: list[dic
             raise ValueError("Invalid source name")
         metadata["document_name"] = source_name
         chunk = dict(chunk, document_metadata=metadata,
-                     content=[x.strip() for x in chunk["content"] if x.strip()])
-        codes = sorted({match.group(0).upper() for match in re.finditer(code_pattern, text, re.I)})
+                     content=[x.strip() for x in chunk["content"] if x.strip()],
+                     ingestion_publication={"recipe": recipe, "model": model,
+                                            "dimension": dimension, "code_pattern": code_pattern,
+                                            "content_sha256": doc.get("content_sha256")})
+        codes = sorted({match.group(0).upper() for match in re.finditer(code_pattern, text, re.I)
+                        if match.group(0).strip()})
         alarm = chunk.get("alarm_name")
         if alarm is not None and not isinstance(alarm, str):
             raise ValueError("Alarm name must be text")
@@ -75,8 +93,8 @@ def gold_rows(doc: dict, fingerprint: str, source_version: str, chunks: list[dic
             "artifact_path": artifact_path, "content": text,
             "chunk_json": json.dumps(chunk, ensure_ascii=False, allow_nan=False),
             "embedding": vector_checked(vector, dimension),
-            "source_path": doc["path"], "acl_json": canonical_acl(doc["acl_json"]),
-            "alarm_code": alarm or "", "equipment_codes": json.dumps(codes, separators=(",", ":")),
+            "source_path": doc["path"], "acl_json": canonical_acl(doc["acl_json"]), "acl_principals": json.loads(canonical_acl(doc["acl_json"])),
+            "alarm_code": alarm or "", "equipment_codes": json.dumps(codes, separators=(",", ":")), "equipment_code_values": codes,
             "chunk_number": ordinal, "source_name": source_name,
         })
     if len({row["chunk_id"] for row in rows}) != len(rows):

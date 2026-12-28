@@ -6,8 +6,11 @@ from zipfile import ZipFile
 
 import pytest
 
-from ingestion.ocr import ImageFormatRejected, ManagedOCR, OCRServiceError, normalize_image
-from ingestion.readers import DocumentReader
+from ingestion.ocr.managed_ocr import ManagedOCR
+from ingestion.ocr.service_error import OCRServiceError
+from ingestion.ocr.image_format_rejected import ImageFormatRejected
+from ingestion.ocr.image_normalizer import ImageNormalizer
+from ingestion.readers.document_reader import DocumentReader
 
 
 def image_bytes(mode="RGB", fmt="PNG", size=(72, 30)):
@@ -37,23 +40,23 @@ def docx_bytes(with_image=True, with_text=True):
 
 def test_normalization_white_alpha_and_size():
     Image = pytest.importorskip("PIL.Image")
-    png = normalize_image(image_bytes("RGBA"))
+    png = ImageNormalizer.normalize(image_bytes("RGBA"))
     with Image.open(BytesIO(png)) as result:
         assert result.mode == "RGB"
         assert result.format == "PNG"
         assert result.getpixel((0, 0)) == (255, 255, 255)
-    large = normalize_image(image_bytes(size=(9000, 20)))
+    large = ImageNormalizer.normalize(image_bytes(size=(9000, 20)))
     with Image.open(BytesIO(large)) as result:
         assert max(result.size) <= 8192
     with pytest.raises(ImageFormatRejected):
-        normalize_image(b"corrupt image")
+        ImageNormalizer.normalize(b"corrupt image")
     with pytest.raises(ImageFormatRejected):
-        normalize_image(b"")
+        ImageNormalizer.normalize(b"")
     out = BytesIO()
     single = Image.new("RGB", (10, 10), "white")
     single.save(out, "TIFF", save_all=True, append_images=[single.copy()])
     with pytest.raises(ImageFormatRejected, match="multi-frame"):
-        normalize_image(out.getvalue())
+        ImageNormalizer.normalize(out.getvalue())
 
 
 def test_docx_native_tables_and_ocr_content():
@@ -253,3 +256,204 @@ def test_pdf_native_table_to_structured_and_searchable_text():
     assert "Pump operating limits" in chunk["content"]
     assert chunk["pages"] == [1]
 
+
+
+
+def test_pdf_tables_include_page_specific_citation():
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open() as doc:
+        for equipment in ("P101", "P202"):
+            page = doc.new_page()
+            for x in (72, 180, 300):
+                page.draw_line((x, 140), (x, 200))
+            for y in (140, 170, 200):
+                page.draw_line((72, y), (300, y))
+            page.insert_text((80, 160), "Equipment")
+            page.insert_text((190, 160), "Pressure")
+            page.insert_text((80, 190), equipment)
+            page.insert_text((190, 190), "40 psi")
+        raw = doc.tobytes()
+    chunks = DocumentReader(lambda _: pytest.fail("native table needs no OCR")).read("same-bbox.pdf", raw)
+    tables = [table for chunk in chunks for table in chunk["tables"]]
+    assert [table["page"] for table in tables] == [1, 2]
+    assert tables[0]["bbox"] == tables[1]["bbox"]
+    assert [table["data"][1][0] for table in tables] == ["P101", "P202"]
+
+
+def test_empty_detected_pdf_table_does_not_drop_native_text(monkeypatch):
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((80, 160), "P101 Operating pressure 40 psi")
+        raw = doc.tobytes()
+    blank_grid = SimpleNamespace(bbox=(70, 140, 350, 200), extract=lambda: [[None, None]])
+    monkeypatch.setattr(fitz.Page, "find_tables", lambda self: SimpleNamespace(tables=[blank_grid]))
+    rows = DocumentReader(lambda _: pytest.fail("native text needs no OCR")).read("blank-grid.pdf", raw)
+    assert rows[0]["content"] == ["P101 Operating pressure 40 psi"]
+    assert rows[0]["tables"] == []
+
+
+def test_pptx_picture_placeholder_is_ocr_processed():
+    pptx = pytest.importorskip("pptx")
+    p = pptx.Presentation()
+    slide = p.slides.add_slide(p.slide_layouts[8])
+    pic = slide.placeholders[1].insert_picture(BytesIO(image_bytes()))
+    assert str(pic.shape_type).startswith("PLACEHOLDER")
+    out = BytesIO()
+    p.save(out)
+    calls = []
+    def recognize(blob):
+        calls.append(blob)
+        return "P101 trip setting"
+    rows = DocumentReader(recognize).read("placeholder.pptx", out.getvalue())
+    assert rows[0]["content"] == ["P101 trip setting"]
+    assert rows[0]["images"] == [f"placeholder.pptx#slide=1&shape={pic.shape_id}"]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("attribute", ["embed", "link"])
+def test_docx_unavailable_image_preserves_text_for_review(attribute):
+    etree = pytest.importorskip("lxml.etree")
+    original_bytes = docx_bytes()
+    altered_bytes = BytesIO()
+    with ZipFile(BytesIO(original_bytes)) as original, ZipFile(altered_bytes, "w") as altered:
+        for info in original.infolist():
+            value = original.read(info.filename)
+            if info.filename == "word/document.xml":
+                root = etree.fromstring(value)
+                blip = root.find(".//{http://schemas.openxmlformats.org/drawingml/2006/main}blip")
+                r_ns = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
+                blip.attrib.pop(r_ns + "embed")
+                blip.set(r_ns + attribute, "rIdUnavailable")
+                value = etree.tostring(root, xml_declaration=True, encoding="UTF-8")
+            altered.writestr(info, value)
+    rows = DocumentReader(lambda _: pytest.fail("unavailable image must not be sent to OCR")).read(
+        "bad-relationship.docx", altered_bytes.getvalue())
+    assert "Native pump alarm" in rows[0]["content"]
+    assert rows[0]["images"] == ["bad-relationship.docx#image_relationship=rIdUnavailable"]
+    assert rows[0]["image_format_reviews"][0]["classification"] == "image_format_rejected"
+
+
+@pytest.mark.parametrize("status", [False, 0, "", {}, "failed"])
+def test_managed_ocr_rejects_malformed_error_status_even_if_falsey(status):
+    with pytest.raises(OCRServiceError, match="invalid error_status"):
+        ManagedOCR(FakeSpark({"error_status": status, "document": {"elements": []}})).extract(b"png")
+
+
+
+def test_pdf_header_image_optimization_keeps_source_review_reference():
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 160), "P101 alarm manual")
+        page.insert_image(fitz.Rect(72, 20, 140, 50), stream=image_bytes())
+        raw = doc.tobytes()
+    chunk = DocumentReader(lambda _: pytest.fail("header should not need separate OCR")).read(
+        "header.pdf", raw)[0]
+    assert chunk["content"] == ["P101 alarm manual"]
+    assert chunk["images"][0].startswith("header.pdf#page=1&bbox=")
+    assert chunk["image_format_reviews"][0]["classification"] == "header_image_skipped"
+    assert chunk["image_format_reviews"][0]["reference"] == chunk["images"][0]
+
+
+def test_managed_ocr_approval_and_bounded_transient_retry():
+    class Flaky(FakeSpark):
+        def __init__(self, failures):
+            super().__init__({"error_status": [], "document": {"elements": [
+                {"type": "text", "content": "Verified text"}]}})
+            self.failures = failures
+            self.attempts = 0
+
+        def first(self):
+            self.attempts += 1
+            if self.attempts <= self.failures:
+                raise TimeoutError("transient")
+            return super().first()
+
+    sleeps = []
+    spark = Flaky(1)
+    assert ManagedOCR(spark, sleep=sleeps.append).extract(b"png") == "Verified text"
+    assert spark.attempts == 2 and sleeps == [1]
+    spark = Flaky(5)
+    with pytest.raises(OCRServiceError):
+        ManagedOCR(spark, sleep=lambda _: None).extract(b"png")
+    assert spark.attempts == 3
+    spark = Flaky(0)
+    with pytest.raises(OCRServiceError, match="not been approved"):
+        ManagedOCR(spark, enabled=False).extract(b"png")
+    assert spark.attempts == 0
+
+
+def test_xlsx_uncached_formulas_reviewed_and_not_embedded():
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    sheet = wb.active
+    sheet.title = "Alarm formulas"
+    sheet.append(["Name of alarm", "=1+2", "Condition logic", "Merged"])
+    sheet.append(["High pressure", "=2+3", "P > 40", None])
+    sheet.append([None, "=3+4", None, None])
+    sheet.append([None, None, None, None])
+    sheet.append(["Low pressure", None, None, None])
+    sheet.merge_cells("D2:E2")
+    out = BytesIO()
+    wb.save(out)
+    rows = DocumentReader(lambda _: pytest.fail("Excel must not call OCR")).read("formulas.xlsx", out.getvalue())
+    assert [row["row_number"] for row in rows] == [2, 5]
+    assert rows[0]["content"] == ["Sheet: Alarm formulas", "Row: 2", "Name of alarm: High pressure",
+                                  "Condition logic: P > 40"]
+    assert rows[0]["formula_review_cells"] == [{
+        "sheet_name": "Alarm formulas", "row_number": 2, "column_number": 2,
+        "cell_ref": "B2", "classification": "excel_formula_uncached",
+    }]
+    reviews = [review for row in rows for review in row.get("image_format_reviews", [])
+               if review["classification"] == "excel_formula_uncached"]
+    assert {review["cell_ref"] for review in reviews} == {"B1", "B2", "B3"}
+    assert all(review["sheet_name"] == "Alarm formulas" and review["column_number"] == 2 for review in reviews)
+    assert "=2+3" not in json.dumps(rows)
+    assert "=3+4" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize("extension", ["xlsx", "xlsm"])
+def test_formula_only_workbook_fails_closed(extension):
+    openpyxl = pytest.importorskip("openpyxl")
+    wb = openpyxl.Workbook()
+    wb.active.append(["Formula"])
+    wb.active.append(["=1+2"])
+    out = BytesIO()
+    wb.save(out)
+    with pytest.raises(ValueError, match="No searchable chunks"):
+        DocumentReader(lambda _: pytest.fail("Excel must not call OCR")).read(
+            f"formula-only.{extension}", out.getvalue())
+
+
+def test_xlsx_saved_formula_cache_is_preserved_without_recalculation():
+    openpyxl = pytest.importorskip("openpyxl")
+    etree = pytest.importorskip("lxml.etree")
+    wb = openpyxl.Workbook()
+    wb.active.append(["Pressure", "Points"])
+    wb.active.append(["=100+200", "=1-1"])
+    wb.active.append(["=1/0", None])
+    native = BytesIO()
+    wb.save(native)
+    modified = BytesIO()
+    ns = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+    with ZipFile(BytesIO(native.getvalue())) as source, ZipFile(modified, "w") as dest:
+        for info in source.infolist():
+            data = source.read(info.filename)
+            if info.filename == "xl/worksheets/sheet1.xml":
+                root = etree.fromstring(data)
+                cells = {cell.get("r"): cell for cell in root.iter(ns + "c")}
+                # Deliberately nonmatching saved result to prove no local evaluation.
+                cells["A2"].find(ns + "v").text = "42"
+                cells["B2"].find(ns + "v").text = "0"
+                cells["A3"].set("t", "e")
+                cells["A3"].find(ns + "v").text = "#DIV/0!"
+                data = etree.tostring(root, xml_declaration=True, encoding="UTF-8")
+            dest.writestr(info, data)
+    rows = DocumentReader(lambda _: pytest.fail("Excel must not call OCR")).read("cached.xlsx", modified.getvalue())
+    assert len(rows) == 1
+    assert rows[0]["cells"] == [{"header": "Pressure", "value": "42", "formula_cached": True},
+                                {"header": "Points", "value": "0", "formula_cached": True}]
+    assert rows[0]["content"] == ["Sheet: Sheet", "Row: 2", "Pressure: 42", "Points: 0"]
+    assert any(review["classification"] == "excel_formula_error" and review["cell_ref"] == "A3"
+               for review in rows[0]["image_format_reviews"])

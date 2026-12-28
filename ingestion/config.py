@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import os
 import re
 from typing import Mapping
+from ingestion.chunking.token_budget import TokenBudget
 
 _TABLE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*\.[A-Za-z_][A-Za-z0-9_]*")
 _ENDPOINT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
@@ -12,7 +13,7 @@ _DEFAULT_CODES = r"(?<![A-Za-z0-9_-])[A-Za-z][A-Za-z0-9]*-\d+[A-Za-z0-9]*(?![A-Z
 def _volume(value: str) -> bool:
     parts = value.rstrip("/").split("/")
     return (len(parts) >= 5 and parts[:2] == ["", "Volumes"]
-            and all(p not in {"", ".", ".."} and "\\" not in p for p in parts[2:]))
+            and all(p not in {"", ".", ".."} and "\\" not in p and all(ord(c) >= 32 for c in p) for p in parts[2:]))
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,7 @@ class Config:
             embedding_endpoint=env.get("EMBEDDING_ENDPOINT", "databricks-bge-large-en").strip(),
             embedding_dimension=integer("EMBEDDING_DIMENSION", 1024, 1, 65536),
             embedding_batch_size=integer("EMBEDDING_BATCH_SIZE", 100, 1, 100),
-            recipe_version=required("INGESTION_RECIPE_VERSION"),
+            recipe_version=required("INGESTION_RECIPE_VERSION") + "|" + TokenBudget.RECIPE,
             index_endpoint=required("VECTOR_SEARCH_ENDPOINT"),
             index_name=required("VECTOR_SEARCH_INDEX"),
             equipment_code_pattern=env.get("EQUIPMENT_CODE_PATTERN", _DEFAULT_CODES),
@@ -79,9 +80,8 @@ class Config:
             raise ValueError("Manifest, state, Gold and index names must be distinct")
         if not _volume(self.bronze_root) or not _volume(self.artifact_root):
             raise ValueError("Bronze and Gold artifacts must use absolute Unity Catalog Volume paths")
-        if (self.artifact_root == self.bronze_root
-                or self.artifact_root.startswith(self.bronze_root + "/")
-                or self.bronze_root.startswith(self.artifact_root + "/")):
+        bronze, artifact = self.bronze_root.casefold(), self.artifact_root.casefold()
+        if bronze == artifact or artifact.startswith(bronze + "/") or bronze.startswith(artifact + "/"):
             raise ValueError("Bronze and artifact paths must not overlap")
         if self.embedding_dimension != 1024:
             raise ValueError("The verified BGE contract requires 1024 dimensions")
@@ -92,6 +92,8 @@ class Config:
         if env.get("ALLOW_MANAGED_OCR", "false").strip().lower() not in {"true", "false"}:
             raise ValueError("ALLOW_MANAGED_OCR must be true or false")
         try:
-            re.compile(self.equipment_code_pattern)
+            code_pattern = re.compile(self.equipment_code_pattern)
         except re.error:
             raise ValueError("Invalid EQUIPMENT_CODE_PATTERN") from None
+        if not self.equipment_code_pattern.strip() or code_pattern.match("") is not None:
+            raise ValueError("EQUIPMENT_CODE_PATTERN must match nonempty codes")
