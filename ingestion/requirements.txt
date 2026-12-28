@@ -1,0 +1,7 @@
+# PySpark is supplied by the approved Databricks Jobs runtime; do not bundle Spark.
+databricks-sdk==0.180.0
+PyMuPDF==1.26.7
+openpyxl==3.1.5
+python-docx==1.2.0
+python-pptx==1.0.2
+Pillow==12.3.0

@@ -7,13 +7,16 @@ from contextlib import closing
 
 
 class BronzeSource:
-    def __init__(self, spark, client, table: str, root: str):
+    def __init__(self, spark, client, table: str, root: str, max_document_bytes: int = 100 * 1024**2):
         self.__spark = spark
         self.__client = client
         self.__table = table
         if not root.startswith("/Volumes/") or posixpath.normpath(root) != root.rstrip("/"):
             raise ValueError("Bronze root must be a normalized Unity Catalog volume path")
         self.__root = root.rstrip("/") + "/"
+        if type(max_document_bytes) is not int or max_document_bytes <= 0:
+            raise ValueError("Invalid maximum document size")
+        self.__max_document_bytes = max_document_bytes
 
     def __normalize(self, raw: dict) -> dict:
         document_id = raw.get("document_id")
@@ -71,7 +74,9 @@ class BronzeSource:
         if normalized["arrival_status"] != "landed":
             raise ValueError("Only landed documents may be read")
         with closing(self.__client.files.download(normalized["path"]).contents) as stream:
-            data = stream.read()
+            data = stream.read(self.__max_document_bytes + 1)
+        if len(data) > self.__max_document_bytes:
+            raise ValueError("Bronze document exceeds configured byte limit")
         if not isinstance(data, bytes) or not data:
             raise ValueError("Bronze file is empty or missing binary content")
         if normalized["content_sha256"] and hashlib.sha256(data).hexdigest() != normalized["content_sha256"]:

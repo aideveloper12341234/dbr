@@ -1,5 +1,6 @@
 """Triggered sync of a preapproved existing Databricks Vector Search index."""
 import time
+import json
 
 
 def _enum(value):
@@ -26,6 +27,16 @@ class IndexSynchronizer:
                 or spec.source_table != self.__gold_table or _enum(spec.pipeline_type) != "TRIGGERED"
                 or vectors != [("embedding", self.__dimension)]):
             raise ValueError("Existing Vector Search index does not match Gold contract")
+        # An omitted columns_to_sync means the full source schema; explicit selections
+        # must not silently drop the searchable evidence and authorization metadata.
+        synced = getattr(spec, "columns_to_sync", None)
+        required = {"document_id", "source_version", "fingerprint", "source_path",
+                    "content", "chunk_json", "acl_json", "alarm_code", "equipment_codes"}
+        if synced and not required.issubset(set(synced)):
+            raise ValueError("Index sync omits searchable evidence or authorization columns")
+        indexed = getattr(spec, "columns_to_index", None)
+        if indexed and not {"content", "alarm_code", "equipment_codes"}.issubset(set(indexed)):
+            raise ValueError("Index omits hybrid-search text or exact-code fields")
         return idx
 
     def __updates(self, pipeline_id: str):
@@ -68,6 +79,16 @@ class IndexSynchronizer:
                         raise RuntimeError("Index reports sync failure")
                     expected_count = self.__spark.table(self.__gold_table).count()
                     if status.ready and status.indexed_row_count == expected_count:
+                        if expected_count:
+                            sample = self.__spark.table(self.__gold_table).select(
+                                "chunk_id", "fingerprint", "embedding").first()
+                            response = self.__client.vector_search_indexes.query_index(
+                                index_name=self.__index_name, columns=["chunk_id", "fingerprint"],
+                                filters_json=json.dumps({"chunk_id": sample["chunk_id"]}),
+                                query_vector=list(sample["embedding"]), num_results=1)
+                            rows = getattr(getattr(response, "result", None), "data_array", None)
+                            if not rows or rows[0][:2] != [sample["chunk_id"], sample["fingerprint"]]:
+                                raise RuntimeError("Index smoke query failed to verify current Gold evidence")
                         return
             self.__sleep(self.__interval)
         raise TimeoutError("Triggered sync not verified; retain pending sync for retry")

@@ -228,3 +228,28 @@ def test_managed_ocr_classification_and_invalid_output():
     with pytest.raises(OCRServiceError):
         ManagedOCR(FakeSpark({"error_status": [], "document": None})).extract(b"png")
     assert ManagedOCR(FakeSpark({"document": {"elements": []}})).extract(b"png") == ""
+
+
+def test_pdf_native_table_to_structured_and_searchable_text():
+    fitz = pytest.importorskip("pymupdf")
+    with fitz.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 110), "Pump operating limits")
+        for x in (72, 180, 300):
+            page.draw_line((x, 140), (x, 200))
+        for y in (140, 170, 200):
+            page.draw_line((72, y), (300, y))
+        page.insert_text((80, 160), "Equipment")
+        page.insert_text((190, 160), "Pressure")
+        page.insert_text((80, 190), "P101")
+        page.insert_text((190, 190), "40 psi")
+        raw = doc.tobytes()
+    def no_ocr(_):
+        pytest.fail("Native PDF table should not need OCR")
+    chunks = DocumentReader(no_ocr).read("table.pdf", raw)
+    chunk = chunks[0]
+    assert chunk["tables"][0]["data"] == [["Equipment", "Pressure"], ["P101", "40 psi"]]
+    assert "Equipment: P101 | Pressure: 40 psi" in chunk["content"]
+    assert "Pump operating limits" in chunk["content"]
+    assert chunk["pages"] == [1]
+
